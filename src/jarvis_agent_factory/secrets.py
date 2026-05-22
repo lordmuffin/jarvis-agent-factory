@@ -144,3 +144,55 @@ class SecretResolver:
         if not data:
             raise SecretError(f"op-connect: item {item_name!r} not found")
         return data[0]["id"]
+
+    async def create_item(
+        self,
+        vault: str,
+        item_name: str,
+        fields: dict[str, str],
+        *,
+        category: str = "API_CREDENTIAL",
+    ) -> str:
+        """Create a new item in 1Password Connect. Returns the item id.
+
+        `fields` maps field label → value. All fields are stored as
+        concealed strings (passwords), which is appropriate for tokens.
+        """
+        if self._passthrough:
+            # In passthrough mode the factory should still work — record
+            # the values in the overrides cache so subsequent resolve()
+            # calls succeed within the same process.
+            for label, value in fields.items():
+                self._overrides[f"op://{vault}/{item_name}/{label}"] = value
+                self._cache[f"op://{vault}/{item_name}/{label}"] = value
+            return f"passthrough-{item_name}"
+
+        if not self._host or not self._token:
+            raise SecretError("OP_CONNECT_HOST or OP_CONNECT_TOKEN not set")
+
+        client = await self._ensure_client()
+        vault_id = await self._lookup_vault_id(client, vault)
+        payload = {
+            "title": item_name,
+            "category": category,
+            "vault": {"id": vault_id},
+            "fields": [
+                {
+                    "label": label,
+                    "type": "CONCEALED",
+                    "purpose": "",
+                    "value": value,
+                }
+                for label, value in fields.items()
+            ],
+        }
+        r = await client.post(
+            f"{self._host}/v1/vaults/{vault_id}/items",
+            json=payload,
+        )
+        if r.status_code not in (200, 201):
+            raise SecretError(
+                f"op-connect: item create failed: HTTP {r.status_code} {r.text[:200]}"
+            )
+        data = r.json()
+        return data["id"]

@@ -8,21 +8,26 @@ calls all happen in one Python process.
 
 ## Status
 
-**Phase A — thin slice.** One bot, end-to-end, with session resume across
-restarts. The factory CLI, hot reload, and vault sync are Phase B / C — see
+**Phase A + B landed.** One-bot thin slice, plus a `factory` CLI that
+creates new agents (stores token in 1Password, appends to agents.toml,
+writes a system prompt) and hot-reloads the running dispatcher via
+SIGHUP — no restart. Vault sync (Phase C) is next — see
 `/home/lordmuffin/.claude/plans/build-jarvis-agent-frolicking-thacker.md`.
 
 ## Layout
 
 ```
 src/jarvis_agent_factory/
-  main.py             entrypoint — loads registry, starts one poller per agent
+  main.py             entrypoint — loads registry, supervisor, signal handlers
+  supervisor.py       owns the live poller set; reload() diffs registry vs. running
   ingress.py          per-bot Telegram getUpdates loop + sendMessage
   dispatcher.py       allowlist gate, per-chat queue, semaphore, interim "working…"
   runtime.py          claude -p subprocess wrapper (--resume aware)
   registry.py         agents.toml parser
   sessions.py         sqlite session_id store
-  secrets.py          op:// resolver via 1Password Connect HTTP API
+  secrets.py          op:// resolver + item-create via 1Password Connect HTTP
+  factory.py          operator CLI — create / list / validate / reload
+  pidfile.py          writes/reads $JAF_DATA_DIR/jaf.pid so factory can SIGHUP
   logging_setup.py    structlog JSON + bot/chat context vars
 ```
 
@@ -54,13 +59,24 @@ over HTTP against the existing `op-connect` LXC (CTID 306,
 
 ## Adding an agent
 
-Until Phase B's `factory create` CLI lands:
+```bash
+uv run factory create
+```
 
-1. Create the bot via [BotFather](https://t.me/BotFather), copy the token.
-2. Store it in 1Password: vault `HomeLab`, item `Jarvis-Agent-<name>`,
-   field `token`.
-3. Append a `[[agent]]` block to `agents.toml`. See `agents.toml.example`.
-4. Restart the process (hot reload arrives in Phase B).
+Interactive — prompts for name, purpose, vault paths, chat allowlist,
+allowed tools, then asks for a fresh BotFather token. Validates the token
+with `getMe`, writes the secret to 1Password (`op://HomeLab/Jarvis-Agent-<name>/token`),
+generates `system_prompts/<name>.md`, appends a `[[agent]]` row to
+`agents.toml`, and sends SIGHUP to the running dispatcher so the new bot
+starts polling immediately.
+
+Other subcommands:
+
+- `factory list` — show every agent in the registry.
+- `factory validate <name>` — re-check the bot token by re-resolving from
+  Connect and calling `getMe`.
+- `factory reload` — send SIGHUP to the running dispatcher (no-op if no
+  pidfile / stale PID).
 
 ## Session persistence
 
@@ -101,6 +117,7 @@ uv run pytest -q
 uv run ruff check src/ tests/
 ```
 
-15 tests covering registry parsing, sessions roundtrip, runtime
-subprocess behavior (against a fake `claude` binary), and dispatcher
-serialization/allowlist gating.
+29 tests covering registry parsing, sessions roundtrip, runtime
+subprocess behavior (against a fake `claude` binary), dispatcher
+serialization/allowlist gating, supervisor hot-reload diff logic (add /
+remove / unchanged / invalid-registry rollback), and the factory CLI.

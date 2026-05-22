@@ -1,7 +1,9 @@
-"""Entrypoint: load registry → resolve secrets → start one poller per agent.
+"""Entrypoint: load registry → resolve secrets → start Supervisor.
 
-Wires every Phase A module together. Hot reload (SIGHUP) is wired in but the
-implementation is a Phase B concern; for the thin slice SIGHUP just logs.
+Owns the process lifecycle. SIGHUP triggers a hot reload (diff the
+registry, start/stop pollers without restart). SIGTERM/SIGINT shut down
+cleanly. A pidfile is written at $JAF_DATA_DIR/jaf.pid so the `factory`
+CLI can target this process.
 """
 
 from __future__ import annotations
@@ -11,41 +13,16 @@ import os
 import signal
 import sys
 
-from .dispatcher import AgentBundle, Dispatcher
-from .ingress import BotPoller, get_me
+from . import pidfile
+from .dispatcher import Dispatcher
 from .logging_setup import configure as configure_logging
 from .logging_setup import get_logger
-from .registry import AgentConfig, default_registry_path, load
+from .registry import default_registry_path, load
 from .secrets import SecretResolver
 from .sessions import SessionStore
+from .supervisor import Supervisor
 
 log = get_logger(__name__)
-
-
-async def _resolve_bundles(
-    agents: list[AgentConfig], resolver: SecretResolver
-) -> dict[str, AgentBundle]:
-    """Resolve every agent's bot token. Validates each via getMe."""
-    bundles: dict[str, AgentBundle] = {}
-    for agent in agents:
-        try:
-            token = await resolver.resolve(agent.bot_token_ref)
-        except Exception:
-            log.exception("startup.token_resolve_failed", agent=agent.name)
-            continue
-        try:
-            me = await get_me(token)
-        except Exception:
-            log.exception("startup.token_invalid", agent=agent.name)
-            continue
-        log.info(
-            "startup.agent_ready",
-            agent=agent.name,
-            telegram_username=me.get("username"),
-            telegram_id=me.get("id"),
-        )
-        bundles[agent.name] = AgentBundle(config=agent, bot_token=token)
-    return bundles
 
 
 async def run() -> int:
@@ -70,27 +47,19 @@ async def run() -> int:
 
     sessions = SessionStore()
     await sessions.open()
-
     resolver = SecretResolver()
-    bundles = await _resolve_bundles(agents, resolver)
-    if not bundles:
+    dispatcher = Dispatcher({}, sessions, oauth_token=oauth_token)
+    supervisor = Supervisor(dispatcher, resolver)
+
+    started = await supervisor.start_initial(agents)
+    if started == 0:
         log.error("startup.no_runnable_agents")
         await sessions.close()
         await resolver.close()
         return 2
 
-    dispatcher = Dispatcher(bundles, sessions, oauth_token=oauth_token)
-
-    pollers: list[BotPoller] = []
-    poll_tasks: list[asyncio.Task[None]] = []
-    for name, bundle in bundles.items():
-        poller = BotPoller(
-            bot_id=name,
-            bot_token=bundle.bot_token,
-            handler=dispatcher.handle,
-        )
-        pollers.append(poller)
-        poll_tasks.append(asyncio.create_task(poller.run(), name=f"poll-{name}"))
+    pidfile_path = pidfile.write()
+    log.info("startup.pidfile", path=str(pidfile_path))
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -100,30 +69,24 @@ async def run() -> int:
         stop.set()
 
     def _reload(*_: object) -> None:
-        log.info("reload.signal_received_noop", note="hot reload is Phase B")
+        log.info("reload.signal_received")
+        asyncio.create_task(supervisor.reload(), name="reload-from-sighup")
 
     loop.add_signal_handler(signal.SIGTERM, _stop)
     loop.add_signal_handler(signal.SIGINT, _stop)
     loop.add_signal_handler(signal.SIGHUP, _reload)
 
-    log.info("startup.complete", agents=list(bundles.keys()))
-    await stop.wait()
-
-    log.info("shutdown.begin")
-    for poller in pollers:
-        poller.stop()
-    for task in poll_tasks:
-        task.cancel()
-    for task in poll_tasks:
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-
-    await dispatcher.shutdown()
-    await sessions.close()
-    await resolver.close()
-    log.info("shutdown.complete")
+    log.info("startup.complete", agents=sorted(supervisor.running_agents))
+    try:
+        await stop.wait()
+    finally:
+        log.info("shutdown.begin")
+        await supervisor.shutdown()
+        await dispatcher.shutdown()
+        await sessions.close()
+        await resolver.close()
+        pidfile.unlink(pidfile_path)
+        log.info("shutdown.complete")
     return 0
 
 

@@ -56,6 +56,26 @@ class Dispatcher:
     def get_agents(self) -> dict[str, AgentBundle]:
         return self._agents
 
+    def register_agent(self, bundle: AgentBundle) -> None:
+        """Add or replace an agent. Safe to call at runtime (hot reload)."""
+        self._agents[bundle.config.name] = bundle
+
+    def unregister_agent(self, name: str) -> AgentBundle | None:
+        """Remove an agent and tear down its per-chat workers.
+
+        In-flight turns running under the old bundle are cancelled. The
+        SessionStore rows are NOT deleted; if the agent is later re-added
+        with the same name, conversations resume from where they left off.
+        """
+        bundle = self._agents.pop(name, None)
+        # Cancel any per-chat worker bound to this agent.
+        for key in list(self._chat_workers):
+            if key[0] == name:
+                task = self._chat_workers.pop(key)
+                task.cancel()
+                self._chat_queues.pop(key, None)
+        return bundle
+
     async def shutdown(self) -> None:
         for task in self._chat_workers.values():
             task.cancel()
