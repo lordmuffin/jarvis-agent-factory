@@ -8,11 +8,11 @@ calls all happen in one Python process.
 
 ## Status
 
-**Phase A + B landed.** One-bot thin slice, plus a `factory` CLI that
-creates new agents (stores token in 1Password, appends to agents.toml,
-writes a system prompt) and hot-reloads the running dispatcher via
-SIGHUP — no restart. Vault sync (Phase C) is next — see
-`/home/lordmuffin/.claude/plans/build-jarvis-agent-frolicking-thacker.md`.
+**Phase A + B + C landed.** One-bot thin slice → `factory` CLI for new
+agents + SIGHUP hot reload → per-agent vault subset sync via rsync, with
+sync_in at startup/reload and sync_out from cron. Next up is the homelab
+PR: `lxc.json`, `docker-compose.yml`, and `deploy-lxc.yaml` edits in
+`np-home-homelab`.
 
 ## Layout
 
@@ -27,8 +27,13 @@ src/jarvis_agent_factory/
   sessions.py         sqlite session_id store
   secrets.py          op:// resolver + item-create via 1Password Connect HTTP
   factory.py          operator CLI — create / list / validate / reload
+  vaultsync.py        rsync-backed sync_in/sync_out + CLI for cron
   pidfile.py          writes/reads $JAF_DATA_DIR/jaf.pid so factory can SIGHUP
   logging_setup.py    structlog JSON + bot/chat context vars
+deploy/
+  Dockerfile          two-stage build; ships claude-code CLI + rsync + cron
+  entrypoint.sh       waits for op-connect, starts crond, execs dispatcher
+  crontab             */5 sync_out --all
 ```
 
 ## Setup
@@ -100,6 +105,38 @@ out of `claude -p --output-format json`'s output and persisted.
 - Interim "⏳ still working…" message at 10s (cancelled if reply lands
   first).
 
+## Vault sync
+
+Each agent owns a list of rsync-style glob patterns (its
+`vault_subset_manifest`). At process start (and after `factory create`
+hot reload), the supervisor runs `sync_in` for that agent:
+
+1. Enumerate files under `$JAF_VAULT_MASTER` matching any pattern.
+2. `rsync -a --files-from=- master/ agent.vault_dir/` — copies only those
+   files into the agent's working directory.
+3. Prune orphans: anything in the agent's dir not in the matched set is
+   deleted (this is what the plan calls `--delete-excluded`).
+
+A cron entry inside the container runs `sync_out` every 5 minutes:
+
+1. Enumerate files under the AGENT's dir matching the manifest.
+2. Rsync them back to master.
+3. **No deletions.** If an agent removed a file, master is not touched —
+   too easy to lose data otherwise. Manually clean master when retiring
+   an agent.
+
+Per-path ownership is enforced *by the matching step itself*: a file
+that doesn't match the manifest never lands in either `--files-from`
+list, so it never moves. The `factory create` flow also refuses to
+register a new agent whose manifest overlaps an existing one.
+
+Manual sync:
+
+```bash
+uv run python -m jarvis_agent_factory.vaultsync sync_in --all
+uv run python -m jarvis_agent_factory.vaultsync sync_out --name scheduler
+```
+
 ## v1 limitations
 
 - One process fronting N pollers. A crash drops every bot until the
@@ -117,7 +154,9 @@ uv run pytest -q
 uv run ruff check src/ tests/
 ```
 
-29 tests covering registry parsing, sessions roundtrip, runtime
+36 tests covering registry parsing, sessions roundtrip, runtime
 subprocess behavior (against a fake `claude` binary), dispatcher
-serialization/allowlist gating, supervisor hot-reload diff logic (add /
-remove / unchanged / invalid-registry rollback), and the factory CLI.
+serialization/allowlist gating, supervisor hot-reload diff logic, the
+factory CLI, and vaultsync sync_in/sync_out (real rsync against tmp
+dirs — confirms per-path filtering, orphan pruning, and no-delete on
+sync_out).

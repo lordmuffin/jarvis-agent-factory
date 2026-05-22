@@ -1,0 +1,7 @@
+# Jarvis Agent Factory — container crontab
+#
+# Run sync_out for every agent every 5 minutes. Output goes to the
+# container's stderr (PID 1 will surface it in `docker logs`).
+#
+# m  h  dom mon dow  command
+*/5  *  *   *   *   cd /app && python -m jarvis_agent_factory.vaultsync sync_out --all 2>&1

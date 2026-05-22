@@ -25,6 +25,7 @@ from .ingress import BotPoller, get_me
 from .logging_setup import get_logger
 from .registry import AgentConfig, default_registry_path, load
 from .secrets import SecretResolver
+from .vaultsync import VaultSyncError, sync_in
 
 log = get_logger(__name__)
 
@@ -49,9 +50,25 @@ class Supervisor:
         """Bring up pollers for the initial registry. Returns count started."""
         bundles = await self._bundle_all(agents)
         for bundle in bundles.values():
+            await self._prepare_vault(bundle.config)
             self._dispatcher.register_agent(bundle)
             self._spawn_poller(bundle)
         return len(bundles)
+
+    async def _prepare_vault(self, agent: AgentConfig) -> None:
+        """Run sync_in for `agent`. Failure is logged but non-fatal — the
+        agent still starts polling so we don't leave a bot dead on a
+        transient NFS hiccup."""
+        try:
+            result = await sync_in(agent)
+            log.info(
+                "supervisor.sync_in_done",
+                agent=agent.name,
+                files=result.files,
+                deleted=result.deleted,
+            )
+        except VaultSyncError:
+            log.exception("supervisor.sync_in_failed", agent=agent.name)
 
     async def reload(self, registry_path=None) -> dict[str, int]:
         """Diff the on-disk registry against running pollers; reconcile.
@@ -85,6 +102,7 @@ class Supervisor:
                     [fresh_by_name[n] for n in to_add]
                 )
                 for bundle in added_bundles.values():
+                    await self._prepare_vault(bundle.config)
                     self._dispatcher.register_agent(bundle)
                     self._spawn_poller(bundle)
 
