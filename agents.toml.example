@@ -1,0 +1,31 @@
+# Jarvis Agent Factory — agent registry
+#
+# Each [[agent]] block defines one bot/agent pair. The factory CLI appends new
+# blocks here; you can also hand-edit.
+#
+# Fields:
+#   name                  Unique kebab-case identifier. Becomes the working
+#                         directory under $JAF_AGENTS_DIR.
+#   bot_token_ref         1Password Connect URI; resolved at startup +
+#                         on hot-reload via the secrets module.
+#   system_prompt_path    Path (relative to $JAF_DATA_DIR) to the agent's
+#                         system prompt markdown file. Loaded by runtime.py
+#                         and prepended to the first turn.
+#   allowed_tools         List of Claude Code tool names this agent may use.
+#                         Passed through to `claude -p --allowedTools`.
+#   vault_subset_manifest List of rsync include patterns. Each entry is a
+#                         relative path under the master vault. The agent
+#                         owns these paths for sync_out (per-path ownership).
+#   chat_id_allowlist     List of Telegram chat IDs allowed to message this
+#                         agent. Messages from any other chat are dropped.
+
+[[agent]]
+name = "scheduler"
+bot_token_ref = "op://HomeLab/Jarvis-Agent-Scheduler/token"
+system_prompt_path = "system_prompts/scheduler.md"
+allowed_tools = ["Read", "Edit", "Bash"]
+vault_subset_manifest = [
+    "10 Projects/Schedule/**",
+    "20 Areas/Personal/TASKS.md",
+]
+chat_id_allowlist = [123456789]
